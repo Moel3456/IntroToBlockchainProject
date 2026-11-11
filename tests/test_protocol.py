@@ -376,7 +376,6 @@ class TestOtherMessagesAndClosing(ProtocolTestCase):
         for line in [
             b'{"type":"getchaintip"}',
             b'{"type":"getmempool"}',
-            b'{"type":"getobject","objectid":"00"}',
             b'{"type":"error","name":"INVALID_FORMAT","msg":"x"}',
         ]:
             self.handler.on_line("a", line)

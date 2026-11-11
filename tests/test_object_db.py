@@ -1,4 +1,7 @@
 import unittest
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 from src.object_db import ObjectDB
 from src.object_handler import ObjectHandler
@@ -8,8 +11,10 @@ from src.canonical_json_handler import CanonicalJSONHandler
 
 class TestObjectHandler(unittest.TestCase):
     def setUp(self):
+        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        db_path = Path(temp_dir) / "data" / "known_objects.db"
+        self.enterContext(patch.object(ObjectDB, "DB_PATH", db_path))
         self.db = ObjectDB()
-        self.db._execute("DELETE FROM known_objects")
 
     def test_init(self):
         # Check database file exists

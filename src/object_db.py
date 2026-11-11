@@ -14,6 +14,7 @@ class ObjectDB:
     DB_PATH = PROJECT_ROOT / "data" / "known_objects.db"
 
     def __init__(self):
+        self.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         self.ensure_table_exists()
 
     def _execute(self, query, params=()):

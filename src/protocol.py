@@ -46,6 +46,9 @@ from typing import Any, Protocol
 
 from src.canonical_json_handler import CanonicalJSONHandler
 from src.peers_storage import PeersStorage
+from src.object_db import ObjectDB
+from src.object_handler import ObjectHandler
+from src.transaction_validator import TransactionValidationError, validate_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -197,10 +200,27 @@ def _validate_peers(message: dict[str, Any]) -> None:
             raise ProtocolViolation(INVALID_FORMAT, f"Invalid peer address {shown}")
 
 
+
+def _validate_object_message(message: dict[str, Any]) -> None:
+    _require_exact_keys(message, {"type", "object"})
+    if not isinstance(message["object"], dict):
+        raise ProtocolViolation(INVALID_FORMAT, "object must be a JSON object")
+
+
+def _validate_object_id_message(message: dict[str, Any]) -> None:
+    _require_exact_keys(message, {"type", "objectid"})
+    object_id = message["objectid"]
+    if not isinstance(object_id, str) or re.fullmatch(r"[0-9a-f]{64}", object_id) is None:
+        raise ProtocolViolation(INVALID_FORMAT, "objectid must be 64 lowercase hex characters")
+
+
 _VALIDATORS: dict[str, Callable[[dict[str, Any]], None]] = {
     "hello": _validate_hello,
     "getpeers": _validate_getpeers,
     "peers": _validate_peers,
+    "object": _validate_object_message,
+    "ihaveobject": _validate_object_id_message,
+    "getobject": _validate_object_id_message,
 }
 
 
@@ -235,6 +255,7 @@ class ProtocolHandler:
         self._agent = agent
         self._advertised_address = advertised_address
         self._storage = storage
+        self._object_db: ObjectDB | None = None
         self._clock = clock
         self._connections: dict[ConnectionId, ConnectionState] = {}
         self._lock = threading.RLock()
@@ -317,10 +338,55 @@ class ProtocolHandler:
             self._send(state, {"type": "peers", "peers": self._peers_to_share()})
         elif msg_type == "peers":
             self._store_peers(message["peers"])
+        elif msg_type == "object":
+            self._receive_object(state, message["object"])
+        elif msg_type == "ihaveobject":
+            object_id = message["objectid"]
+            if not self._get_object_db().check_object_contained(object_id):
+                self._send(state, ObjectHandler.get_get_object_message(object_id))
+        elif msg_type == "getobject":
+            object_id = message["objectid"]
+            obj = self._get_object_db().get_object_with_id(object_id)
+            if obj is None:
+                self._send(state, {
+                    "type": "error",
+                    "name": UNKNOWN_OBJECT,
+                    "msg": f"Unknown object {object_id}",
+                })
+            else:
+                self._send(state, ObjectHandler.get_object_message(obj))
         elif msg_type == "error":
             logger.warning("%r reported error %r: %r", state.conn_id, message.get("name"), message.get("msg"))
         else:
             logger.debug("Ignoring %r message from %r (not part of Task 1)", msg_type, state.conn_id)
+
+
+    def _get_object_db(self) -> ObjectDB:
+        if self._object_db is None:
+            self._object_db = ObjectDB()
+        return self._object_db
+
+
+    def _receive_object(self, state: ConnectionState, transaction: dict[str, Any]) -> None:
+        if self._object_db is None:
+            self._object_db = ObjectDB()
+
+        try:
+            validate_transaction(transaction, self._object_db)
+        except TransactionValidationError as error:
+            if error.name == UNKNOWN_OBJECT:
+                self._send(state, {"type": "error", "name": error.name, "msg": str(error)})
+                return
+            raise ProtocolViolation(error.name, str(error)) from error
+
+        canonical_json = CanonicalJSONHandler.to_canonical_json(transaction)
+        if self._object_db.store_object(canonical_json):
+            object_id = ObjectHandler.to_object_id(canonical_json)
+            announcement = ObjectHandler.get_i_have_object_message(object_id)
+            for peer in self._connections.values():
+                if peer.hello_received:
+                    self._send(peer, announcement)
+
 
     def _peers_to_share(self) -> list[str]:
         try:
