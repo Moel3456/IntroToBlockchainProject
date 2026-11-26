@@ -1,6 +1,8 @@
 import sqlite3
+import json
 from pathlib import Path
 from typing import Any
+from src.genesis import GENESIS_BLOCK
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 db_path = PROJECT_ROOT / "data" / "known_objects.db"
@@ -16,6 +18,7 @@ class ObjectDB:
     def __init__(self):
         self.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         self.ensure_table_exists()
+        self.store_validated_block(GENESIS_BLOCK, 0, set())
 
     def _execute(self, query, params=()):
         connection = sqlite3.connect(self.DB_PATH, timeout=10)
@@ -38,6 +41,63 @@ class ObjectDB:
             "obj_json TEXT NOT NULL, "
             "saved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
+        self._execute(
+            "CREATE TABLE IF NOT EXISTS block_states "
+            "(block_id TEXT PRIMARY KEY, "
+            "height INTEGER NOT NULL, "
+            "utxo_json TEXT NOT NULL)"
+        )
+
+
+    def get_block_state(
+        self,
+        block_id: str,
+    ) -> tuple[int, set[tuple[str, int]]] | None:
+        rows = self._execute(
+            "SELECT height, utxo_json FROM block_states WHERE block_id = ?",
+            (block_id,),
+        )
+
+        if not rows:
+            return None
+
+        height, utxo_json = rows[0]
+        utxos = {
+            (tx_id, index)
+            for tx_id, index in json.loads(utxo_json)
+        }
+        return height, utxos
+
+
+    def store_validated_block(
+        self,
+        block: dict[str, Any],
+        height: int,
+        utxos: set[tuple[str, int]],
+    ) -> bool:
+        canonical_json = CanonicalJSONHandler.to_canonical_json(block)
+        block_id = ObjectHandler.to_object_id(canonical_json)
+        utxo_json = json.dumps(sorted(utxos))
+
+        connection = sqlite3.connect(self.DB_PATH, timeout=10)
+
+        try:
+            with connection:
+                connection.execute(
+                    "INSERT OR IGNORE INTO known_objects "
+                    "(obj_id, obj_json) VALUES (?, ?)",
+                    (block_id, canonical_json),
+                )
+
+                cursor = connection.execute(
+                    "INSERT OR IGNORE INTO block_states "
+                    "(block_id, height, utxo_json) VALUES (?, ?, ?)",
+                    (block_id, height, utxo_json),
+                )
+
+                return cursor.rowcount == 1
+        finally:
+            connection.close()
 
     def store_object(self, obj: str | dict) -> bool:
         """Store a canonical JSON object if it does not already exist.

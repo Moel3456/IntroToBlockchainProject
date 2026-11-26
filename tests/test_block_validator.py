@@ -1,6 +1,15 @@
 import unittest
 
-from src.block_validator import BlockValidator, BlockValidationError
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from src.canonical_json_handler import CanonicalJSONHandler
+
+from src.block_validator import (
+    BlockValidator,
+    BlockValidationError,
+    MissingTransactions,
+)
 from unittest.mock import MagicMock, patch
 
 
@@ -107,53 +116,54 @@ class TestBlockValidator(unittest.TestCase):
             # Callback should not be called since the transaction was already present
             mock_callback.assert_not_called()
 
-    def test_check_transactions_in_db_arrives_within_timeout(self):
-        # Case 2: Transaction is initially missing, but arrives within the 5s timeout
-        block_with_tx = self.valid_block.copy()
-        block_with_tx["txids"] = ["some_tx_id_123"]
+    def test_missing_transaction_can_be_checked_again_after_arrival(self):
+        block = self.valid_block.copy()
+        tx_id = "a" * 64
+        block["txids"] = [tx_id]
 
-        with patch("src.block_validator.ObjectDB") as mock_db_class, \
-                patch("time.time") as mock_time, \
-                patch("time.sleep") as mock_sleep:
-            mock_db = mock_db_class.return_value
+        with patch("src.block_validator.ObjectDB") as mock_db_class:
+            db = mock_db_class.return_value
+            db.check_object_contained.return_value = False
+            callback = MagicMock()
 
-            # Simulate: First check is False, subsequent check is True
-            mock_db.check_object_contained.side_effect = [False, True]
+            with self.assertRaises(MissingTransactions) as context:
+                BlockValidator.check_transactions_in_db(block, callback)
 
-            # Simulate time progression (start -> small jump < 5s)
-            mock_time.side_effect = [0.0, 0.0, 1.0]
+            self.assertEqual(context.exception.transaction_ids, [tx_id])
+            callback.assert_called_once_with(tx_id)
+            db.check_object_contained.assert_called_once_with(tx_id)
 
-            mock_callback = MagicMock()
+            # The transaction arrives before validation is attempted again.
+            db.check_object_contained.return_value = True
+            callback.reset_mock()
 
-            # Should complete successfully
-            BlockValidator.check_transactions_in_db(block_with_tx, request_object_callback=mock_callback)
+            BlockValidator.check_transactions_in_db(block, callback)
 
-            # Verify that the callback was called with the correct tx_id
-            mock_callback.assert_called_once_with("some_tx_id_123")
+            callback.assert_not_called()
 
-    def test_check_transactions_in_db_timeout_fails(self):
-        # Case 3: Transaction is missing and does not arrive within 5s -> UNFINDABLE_OBJECT
-        block_with_tx = self.valid_block.copy()
-        block_with_tx["txids"] = ["missing_tx_id_999"]
+    def test_all_missing_transactions_are_requested_once(self):
+        block = self.valid_block.copy()
+        first_id = "a" * 64
+        second_id = "b" * 64
+        block["txids"] = [first_id, second_id, first_id]
 
-        with patch("src.block_validator.ObjectDB") as mock_db_class, \
-                patch("time.time") as mock_time, \
-                patch("time.sleep") as mock_sleep:
-            mock_db = mock_db_class.return_value
-            # DB always returns False (never arrives)
-            mock_db.check_object_contained.return_value = False
+        with patch("src.block_validator.ObjectDB") as mock_db_class:
+            db = mock_db_class.return_value
+            db.check_object_contained.return_value = False
+            callback = MagicMock()
 
-            # Simulate time exceeding the 5-second limit
-            mock_time.side_effect = [0.0, 0.0, 2.0, 4.0, 6.0]
+            with self.assertRaises(MissingTransactions) as context:
+                BlockValidator.check_transactions_in_db(block, callback)
 
-            mock_callback = MagicMock()
-
-            # Must fail with BlockValidationError("UNFINDABLE_OBJECT", ...)
-            with self.assertRaises(BlockValidationError) as ctx:
-                BlockValidator.check_transactions_in_db(block_with_tx, request_object_callback=mock_callback)
-
-            self.assertEqual(ctx.exception.error_name, "UNFINDABLE_OBJECT")
-            mock_callback.assert_called_once_with("missing_tx_id_999")
+            self.assertEqual(
+                context.exception.transaction_ids,
+                [first_id, second_id],
+            )
+            self.assertEqual(
+                [call.args[0] for call in callback.call_args_list],
+                [first_id, second_id],
+            )
+            self.assertEqual(db.check_object_contained.call_count, 2)
 
     def test_check_for_coinbase_valid(self):
         # Valid block with a single coinbase transaction at index 0
@@ -233,7 +243,11 @@ class TestBlockValidator(unittest.TestCase):
             mock_db.get_object_with_id.return_value = coinbase_tx
 
             # Should pass successfully with the exact protocol example data
-            BlockValidator.validate_coinbase_transaction(block_cb)
+            BlockValidator.validate_coinbase_transaction(
+                block_cb,
+                height=1,
+                total_fees=0,
+            )
             BlockValidator.check_for_coinbase_transaction(block_cb)
 
     def test_validate_coinbase_invalid_outputs_fails(self):
@@ -252,8 +266,12 @@ class TestBlockValidator(unittest.TestCase):
             mock_db.get_object_with_id.return_value = cb_tx
 
             with self.assertRaises(BlockValidationError) as ctx:
-                BlockValidator.validate_coinbase_transaction(block_cb)
-            self.assertEqual(ctx.exception.error_name, "INVALID_COINBASE_TRANSACTION")
+                BlockValidator.validate_coinbase_transaction(
+                    block_cb,
+                    height=1,
+                    total_fees=0,
+                )
+            self.assertEqual(ctx.exception.error_name, "INVALID_FORMAT")
 
     def test_validate_coinbase_conservation_law_exceeded_fails(self):
         # Coinbase output exceeds reward + fees -> violates conservation law
@@ -262,7 +280,7 @@ class TestBlockValidator(unittest.TestCase):
 
         cb_tx = {
             "height": 1,
-            "outputs": [{"pubkey": "some_pubkey", "value": 999999999999999}], # Too high!
+            "outputs": [{"pubkey": "a" * 64, "value": 999999999999999}], # Too high!
             "type": "transaction"
         }
 
@@ -271,5 +289,95 @@ class TestBlockValidator(unittest.TestCase):
             mock_db.get_object_with_id.return_value = cb_tx
 
             with self.assertRaises(BlockValidationError) as ctx:
-                BlockValidator.validate_coinbase_transaction(block_cb)
-            self.assertEqual(ctx.exception.error_name, "INVALID_COINBASE_TRANSACTION")
+                BlockValidator.validate_coinbase_transaction(
+                    block_cb,
+                    height=1,
+                    total_fees=0,
+                )
+            self.assertEqual(
+                ctx.exception.error_name,
+                "INVALID_BLOCK_COINBASE",
+            )
+
+
+    def test_coinbase_height_must_match_block_height(self):
+        block = self.valid_block.copy()
+        tx_id = "a" * 64
+        block["txids"] = [tx_id]
+
+        coinbase = {
+            "type": "transaction",
+            "height": 2,
+            "outputs": [
+                {"pubkey": "b" * 64, "value": 50 * 10**12}
+            ],
+        }
+
+        with patch("src.block_validator.ObjectDB") as mock_db_class:
+            mock_db_class.return_value.get_object_with_id.return_value = coinbase
+
+            with self.assertRaises(BlockValidationError) as context:
+                BlockValidator.validate_coinbase_transaction(
+                    block,
+                    height=1,
+                    total_fees=0,
+                )
+
+            self.assertEqual(
+                context.exception.error_name,
+                "INVALID_BLOCK_COINBASE",
+            )
+
+    def test_execute_transaction_updates_utxos_and_prevents_double_spend(self):
+        private_key = Ed25519PrivateKey.generate()
+        public_key = private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        ).hex()
+
+        funding_id = "a" * 64
+        transaction_id = "b" * 64
+
+        funding_transaction = {
+            "type": "transaction",
+            "height": 1,
+            "outputs": [{"pubkey": public_key, "value": 10}],
+        }
+
+        transaction = {
+            "type": "transaction",
+            "inputs": [{
+                "outpoint": {"txid": funding_id, "index": 0},
+                "sig": None,
+            }],
+            "outputs": [{"pubkey": public_key, "value": 9}],
+        }
+
+        signing_bytes = CanonicalJSONHandler.to_canonical_json(
+            transaction
+        ).encode("utf-8")
+        transaction["inputs"][0]["sig"] = private_key.sign(
+            signing_bytes
+        ).hex()
+
+        db = MagicMock()
+        db.get_object_with_id.return_value = funding_transaction
+        utxos = {(funding_id, 0)}
+
+        fee = BlockValidator.execute_regular_transaction(
+            transaction_id, transaction, utxos, db
+        )
+
+        self.assertEqual(fee, 1)
+        self.assertEqual(utxos, {(transaction_id, 0)})
+
+        with self.assertRaises(BlockValidationError) as context:
+            BlockValidator.execute_regular_transaction(
+                transaction_id, transaction, utxos, db
+            )
+
+        self.assertEqual(
+            context.exception.error_name,
+            "INVALID_TX_OUTPOINT",
+        )
+        self.assertEqual(utxos, {(transaction_id, 0)})

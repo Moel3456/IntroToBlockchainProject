@@ -45,7 +45,11 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from src.canonical_json_handler import CanonicalJSONHandler
-from src.block_validator import BlockValidator, BlockValidationError
+from src.block_validator import (
+    BlockValidator,
+    BlockValidationError,
+    MissingTransactions,
+)
 from src.peers_storage import PeersStorage
 from src.object_db import ObjectDB
 from src.object_handler import ObjectHandler
@@ -99,6 +103,21 @@ class ConnectionState:
     handshake_deadline: float
     hello_received: bool = False
     closing: bool = False
+
+
+@dataclass
+class PendingBlock:
+    block: dict[str, Any]
+    missing_ids: set[str]
+    deadline: float
+    sources: list[ConnectionState]
+
+@dataclass
+class PendingTransaction:
+    transaction: dict[str, Any]
+    missing_ids: set[str]
+    deadline: float
+    sources: list[ConnectionState]
 
 
 def is_printable_ascii(text: str) -> bool:
@@ -258,6 +277,9 @@ class ProtocolHandler:
         self._object_db: ObjectDB | None = None
         self._clock = clock
         self._connections: dict[ConnectionId, ConnectionState] = {}
+        self._pending_blocks: dict[str, PendingBlock] = {}
+        self._pending_transactions: dict[str, PendingTransaction] = {}
+        self._resuming_transactions = False
         self._lock = threading.RLock()
 
     def on_connection_opened(self, conn_id: ConnectionId, outgoing_peer: str | None = None) -> None:
@@ -310,12 +332,65 @@ class ProtocolHandler:
     def check_timeouts(self) -> None:
         with self._lock:
             now = self._clock()
-            expired = [
-                state for state in self._connections.values()
-                if not state.closing and not state.hello_received and now >= state.handshake_deadline
+
+            expired_connections = [
+                state
+                for state in self._connections.values()
+                if (
+                    not state.closing
+                    and not state.hello_received
+                    and now >= state.handshake_deadline
+                )
             ]
-            for state in expired:
-                self._reject(state, ProtocolViolation(INVALID_HANDSHAKE, "No hello received within 20 seconds"))
+
+            for state in expired_connections:
+                self._reject(
+                    state,
+                    ProtocolViolation(
+                        INVALID_HANDSHAKE,
+                        "No hello received within 20 seconds",
+                    ),
+                )
+
+            expired_blocks = [
+                block_id
+                for block_id, pending in self._pending_blocks.items()
+                if now >= pending.deadline
+            ]
+
+            for block_id in expired_blocks:
+                pending = self._pending_blocks.pop(block_id)
+
+                for source in pending.sources:
+                    if not source.closing:
+                        self._send(source, {
+                            "type": "error",
+                            "name": "UNFINDABLE_OBJECT",
+                            "msg": (
+                                f"Could not obtain all transactions "
+                                f"for block {block_id} within 5 seconds"
+                            ),
+                        })
+
+            expired_transactions = [
+                object_id
+                for object_id, pending in self._pending_transactions.items()
+                if now >= pending.deadline
+            ]
+
+            for object_id in expired_transactions:
+                pending = self._pending_transactions.pop(object_id)
+
+                for source in pending.sources:
+                    if not source.closing:
+                        self._send(source, {
+                            "type": "error",
+                            "name": "UNFINDABLE_OBJECT",
+                            "msg": (
+                                f"Could not obtain all dependencies "
+                                f"for transaction {object_id} within 5 seconds"
+                            ),
+                        })
 
     def on_connect_failed(self, peer: str) -> None:
         """Forget a peer we could not reach ("if you discover that a node is offline, you should forget it")."""
@@ -339,7 +414,12 @@ class ProtocolHandler:
         elif msg_type == "peers":
             self._store_peers(message["peers"])
         elif msg_type == "object":
-            self._receive_object(state, message["object"])
+            obj = message["object"]
+
+            if obj.get("type") == "block":
+                self._receive_block(state, obj)
+            else:
+                self._receive_object(state, obj)
         elif msg_type == "ihaveobject":
             object_id = message["objectid"]
             if not self._get_object_db().check_object_contained(object_id):
@@ -365,25 +445,71 @@ class ProtocolHandler:
             self._object_db = ObjectDB()
         return self._object_db
 
-    def _receive_object(self, state: ConnectionState, transaction: dict[str, Any]) -> None:
-        if self._object_db is None:
-            self._object_db = ObjectDB()
+    def _receive_object(
+        self,
+        state: ConnectionState,
+        transaction: dict[str, Any],
+    ) -> None:
+        db = self._get_object_db()
+        canonical_json = CanonicalJSONHandler.to_canonical_json(transaction)
+        object_id = ObjectHandler.to_object_id(canonical_json)
+
+        pending = self._pending_transactions.get(object_id)
+        if pending is not None and self._clock() >= pending.deadline:
+            self.check_timeouts()
+            return
 
         try:
-            validate_transaction(transaction, self._object_db)
+            validate_transaction(transaction, db)
         except TransactionValidationError as error:
-            if error.name == UNKNOWN_OBJECT:
-                self._send(state, {"type": "error", "name": error.name, "msg": str(error)})
-                return
-            raise ProtocolViolation(error.name, str(error)) from error
+            if error.name != UNKNOWN_OBJECT:
+                self._discard_pending_dependents(object_id)
+                self._pending_transactions.pop(object_id, None)
+                raise ProtocolViolation(error.name, str(error)) from error
 
-        canonical_json = CanonicalJSONHandler.to_canonical_json(transaction)
-        if self._object_db.store_object(canonical_json):
-            object_id = ObjectHandler.to_object_id(canonical_json)
+
+            missing_ids = {
+                tx_input["outpoint"]["txid"]
+                for tx_input in transaction["inputs"]
+                if not db.check_object_contained(
+                    tx_input["outpoint"]["txid"]
+                )
+            }
+
+            if pending is None:
+                pending = PendingTransaction(
+                    transaction=transaction,
+                    missing_ids=missing_ids,
+                    deadline=self._clock() + 5.0,
+                    sources=[state],
+                )
+                self._pending_transactions[object_id] = pending
+            else:
+                pending.missing_ids = missing_ids
+
+                if not any(source is state for source in pending.sources):
+                    pending.sources.append(state)
+
+            for missing_id in sorted(missing_ids):
+                request = ObjectHandler.get_get_object_message(missing_id)
+
+                for peer in self._connections.values():
+                    if peer.hello_received and not peer.closing:
+                        self._send(peer, request)
+
+            return
+
+        self._pending_transactions.pop(object_id, None)
+
+        if db.store_object(canonical_json):
             announcement = ObjectHandler.get_i_have_object_message(object_id)
+
             for peer in self._connections.values():
-                if peer.hello_received:
+                if peer.hello_received and not peer.closing:
                     self._send(peer, announcement)
+
+        self._resume_pending_blocks(object_id)
+        self._resume_pending_transactions()
 
     def _peers_to_share(self) -> list[str]:
         try:
@@ -428,34 +554,165 @@ class ProtocolHandler:
         line = CanonicalJSONHandler.to_canonical_json(message) + "\n"
         self._transport.send(state.conn_id, line.encode("utf-8"))
 
-    # TODO check method pls
-    def _receive_block(self, state: ConnectionState, block: dict[str, Any]) -> None:
 
-        # 1. define callback for getobjet messages
-        def request_missing_transaction(tx_id: str):
-            get_obj_msg = ObjectHandler.get_get_object_message(tx_id)
-            self._send(state, get_obj_msg)
+
+    def _discard_pending_dependents(self, object_id: str) -> None:
+        failed_ids = [object_id]
+
+        while failed_ids:
+            failed_id = failed_ids.pop()
+
+            for pending_objects in (
+                self._pending_transactions,
+                self._pending_blocks,
+            ):
+                for pending_id, pending in list(pending_objects.items()):
+                    if failed_id not in pending.missing_ids:
+                        continue
+
+                    pending_objects.pop(pending_id, None)
+                    failed_ids.append(pending_id)
+
+                    for source in pending.sources:
+                        if not source.closing:
+                            self._send(source, {
+                                "type": "error",
+                                "name": "INVALID_ANCESTRY",
+                                "msg": (
+                                    f"Object {pending_id} depends on "
+                                    f"invalid object {failed_id}"
+                                ),
+                            })
+
+
+    def _resume_pending_transactions(self) -> None:
+        if self._resuming_transactions:
+            return
+
+        self._resuming_transactions = True
 
         try:
-            # do block validation
-            BlockValidator.validate_block(block, request_object_callback=request_missing_transaction)
+            db = self._get_object_db()
 
-            # if successful continue with saving
-            self._get_object_db().store_object(block)
+            while True:
+                ready = [
+                    (object_id, pending)
+                    for object_id, pending in self._pending_transactions.items()
+                    if (
+                        self._clock() < pending.deadline
+                        and all(
+                            db.check_object_contained(missing_id)
+                            for missing_id in pending.missing_ids
+                        )
+                    )
+                ]
 
-            # Convert to canonical JSON and compute block_id
-            canonical_json = CanonicalJSONHandler.to_canonical_json(block)
-            block_id = ObjectHandler.to_object_id(canonical_json)
+                if not ready:
+                    break
 
-            # Save the block in the local object database
-            if self._get_object_db().store_object(canonical_json):
-                # Gossip the new block to all connected peers using ihaveobject
-                announcement = ObjectHandler.get_i_have_object_message(block_id)
-                for peer in self._connections.values():
-                    if peer.hello_received:
-                        self._send(peer, announcement)
+                for object_id, pending in ready:
+                    self._pending_transactions.pop(object_id, None)
 
-        except BlockValidationError as e:
-            # TODO check which error and send corresponding message to client
-            pass
-        return
+                    try:
+                        self._receive_object(
+                            pending.sources[0],
+                            pending.transaction,
+                        )
+                    except ProtocolViolation as violation:
+                        for source in pending.sources:
+                            if not source.closing:
+                                self._reject(source, violation)
+        finally:
+            self._resuming_transactions = False
+
+    def _resume_pending_blocks(self, object_id: str) -> None:
+        for block_id, pending in list(self._pending_blocks.items()):
+            if object_id not in pending.missing_ids:
+                continue
+
+            pending.missing_ids.discard(object_id)
+
+            if pending.missing_ids:
+                continue
+
+            if self._clock() >= pending.deadline:
+                continue
+
+            try:
+                self._receive_block(pending.sources[0], pending.block)
+            except ProtocolViolation as violation:
+                for source in pending.sources:
+                    if not source.closing:
+                        self._reject(source, violation)
+
+
+    # TODO check method pls
+    def _receive_block(
+        self,
+        state: ConnectionState,
+        block: dict[str, Any],
+    ) -> None:
+        db = self._get_object_db()
+        canonical_json = CanonicalJSONHandler.to_canonical_json(block)
+        block_id = ObjectHandler.to_object_id(canonical_json)
+        pending = self._pending_blocks.get(block_id)
+        if pending is not None and self._clock() >= pending.deadline:
+            self.check_timeouts()
+            return
+
+        if db.check_object_contained(block_id):
+            return
+
+        try:
+            height, utxos = BlockValidator.validate_block(block)
+
+        except MissingTransactions as error:
+            pending = self._pending_blocks.get(block_id)
+
+            if pending is None:
+                pending = PendingBlock(
+                    block=block,
+                    missing_ids=set(error.transaction_ids),
+                    deadline=self._clock() + 5.0,
+                    sources=[state],
+                )
+                self._pending_blocks[block_id] = pending
+
+                for tx_id in error.transaction_ids:
+                    request = ObjectHandler.get_get_object_message(tx_id)
+
+                    for peer in self._connections.values():
+                        if peer.hello_received and not peer.closing:
+                            self._send(peer, request)
+            else:
+                pending.missing_ids = set(error.transaction_ids)
+
+                if not any(source is state for source in pending.sources):
+                    pending.sources.append(state)
+
+            return
+
+        except BlockValidationError as error:
+            self._pending_blocks.pop(block_id, None)
+
+            if error.error_name in {"UNKNOWN_OBJECT", "UNFINDABLE_OBJECT"}:
+                self._send(state, {
+                    "type": "error",
+                    "name": error.error_name,
+                    "msg": str(error),
+                })
+                return
+
+            raise ProtocolViolation(
+                error.error_name,
+                str(error),
+            ) from error
+
+        self._pending_blocks.pop(block_id, None)
+
+        if db.store_validated_block(block, height, utxos):
+            announcement = ObjectHandler.get_i_have_object_message(block_id)
+
+            for peer in self._connections.values():
+                if peer.hello_received and not peer.closing:
+                    self._send(peer, announcement)

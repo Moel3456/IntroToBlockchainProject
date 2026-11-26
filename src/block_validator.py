@@ -1,9 +1,17 @@
 import time
+import re
 from typing import Any, Callable
 
+from src.genesis import GENESIS_BLOCK_ID
 from src.canonical_json_handler import CanonicalJSONHandler
 from src.object_db import ObjectDB
 from src.object_handler import ObjectHandler
+from src.transaction_validator import (
+    TransactionValidationError,
+    get_referenced_output,
+    validate_transaction,
+    validate_transaction_format,
+)
 
 
 class BlockValidationError(Exception):
@@ -12,31 +20,80 @@ class BlockValidationError(Exception):
         super().__init__(message)
 
 
+class MissingTransactions(Exception):
+    def __init__(self, transaction_ids: list[str]):
+        self.transaction_ids = transaction_ids
+        super().__init__("Block validation is waiting for transactions")
+
+
 class BlockValidator:
     @staticmethod
-    def validate_block(block: dict[str, Any], request_object_callback: Callable[[str], None] | None = None) -> None:
-        """
-        Validates a block according to the Kerma protocol.
-
-        Raises:
-            BlockValidationError: If the block is invalid or if required
-                                  transactions cannot be found within 5s
-                                  (e.g., UNFINDABLE_OBJECT). The caller
-                                  must catch this and notify the peer via network
-                                  without closing the connection.
-        """
+    def validate_block(
+        block: dict[str, Any],
+        request_object_callback: Callable[[str], None] | None = None,
+    ) -> tuple[int, set[tuple[str, int]]]:
         BlockValidator.check_all_fields_exist(block)
         BlockValidator.check_target(block)
         BlockValidator.check_pow(block)
         BlockValidator.check_previous_block(block)
-        BlockValidator.check_transactions_in_db(block, request_object_callback)
-        BlockValidator.check_each_transaction_in_block(block)
-        BlockValidator.check_for_coinbase_transaction(block)
-        BlockValidator.validate_coinbase_transaction(block)
+        BlockValidator.check_transactions_in_db(
+            block,
+            request_object_callback,
+        )
+
+        height, utxos, total_fees = (
+            BlockValidator.check_each_transaction_in_block(block)
+        )
+
+        BlockValidator.validate_coinbase_transaction(
+            block,
+            height,
+            total_fees,
+        )
+
+        return height, utxos
 
     @staticmethod
     def check_previous_block(block: dict[str, Any]) -> None:
-        pass
+        if block["created"] > time.time():
+            raise BlockValidationError(
+                "INVALID_BLOCK_TIMESTAMP",
+                "Block timestamp is in the future"
+            )
+
+        previous_id = block["previd"]
+
+        if previous_id is None:
+            canonical_json = CanonicalJSONHandler.to_canonical_json(block)
+            block_id = ObjectHandler.to_object_id(canonical_json)
+
+            if block_id != GENESIS_BLOCK_ID:
+                raise BlockValidationError(
+                    "INVALID_GENESIS",
+                    "Only the protocol's genesis block may have no parent"
+                )
+            return
+
+        db = ObjectDB()
+        parent = db.get_object_with_id(previous_id)
+
+        if parent is None:
+            raise BlockValidationError(
+                "UNKNOWN_OBJECT",
+                f"Unknown parent block {previous_id}"
+            )
+
+        if parent.get("type") != "block":
+            raise BlockValidationError(
+                "INVALID_FORMAT",
+                "Block previd must reference a block"
+            )
+
+        if block["created"] <= parent["created"]:
+            raise BlockValidationError(
+                "INVALID_BLOCK_TIMESTAMP",
+                "Block timestamp must be strictly later than its parent's"
+            )
 
     @staticmethod
     def check_target(block: dict[str, Any]) -> None:
@@ -49,9 +106,14 @@ class BlockValidator:
 
     @staticmethod
     def check_all_fields_exist(block: dict[str, Any]) -> None:
-        # note and miner optional
-        required_keys = ["T", "created", "nonce", "previd", "txids", "type"]
-        allowed_keys = ["miner", "note"] + required_keys
+        if not isinstance(block, dict):
+            raise BlockValidationError(
+                "INVALID_FORMAT",
+                "Block must be a JSON object"
+            )
+
+        required_keys = {"T", "created", "nonce", "previd", "txids", "type"}
+        allowed_keys = required_keys | {"miner", "note"}
 
         for field in required_keys:
             if field not in block:
@@ -67,6 +129,60 @@ class BlockValidator:
                     f"Unexpected field present: {field}"
                 )
 
+        if block["type"] != "block":
+            raise BlockValidationError(
+                "INVALID_FORMAT",
+                'Block type must be "block"'
+            )
+
+        if type(block["created"]) is not int or block["created"] < 0:
+            raise BlockValidationError(
+                "INVALID_FORMAT",
+                "Block created must be a non-negative integer"
+            )
+
+        if not isinstance(block["txids"], list):
+            raise BlockValidationError(
+                "INVALID_FORMAT",
+                "Block txids must be a list"
+            )
+
+        for field in ("T", "nonce"):
+            value = block[field]
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise BlockValidationError(
+                    "INVALID_FORMAT",
+                    f"Block {field} must be 64 lowercase hexadecimal characters"
+                )
+
+        previous_id = block["previd"]
+        if previous_id is not None:
+            if not isinstance(previous_id, str) or re.fullmatch(r"[0-9a-f]{64}", previous_id) is None:
+                raise BlockValidationError(
+                    "INVALID_FORMAT",
+                    "Block previd must be null or 64 lowercase hexadecimal characters"
+                )
+
+        for tx_id in block["txids"]:
+            if not isinstance(tx_id, str) or re.fullmatch(r"[0-9a-f]{64}", tx_id) is None:
+                raise BlockValidationError(
+                    "INVALID_FORMAT",
+                    "Each transaction ID must be 64 lowercase hexadecimal characters"
+                )
+
+        for field in ("miner", "note"):
+            if field in block:
+                value = block[field]
+                if (
+                    not isinstance(value, str)
+                    or len(value) > 128
+                    or any(not 0x20 <= ord(char) <= 0x7E for char in value)
+                ):
+                    raise BlockValidationError(
+                        "INVALID_FORMAT",
+                        f"Block {field} must be printable ASCII of at most 128 characters"
+                    )
+
     @staticmethod
     def check_pow(block: dict[str, Any]) -> None:
         c_json = CanonicalJSONHandler.to_canonical_json(block)
@@ -78,65 +194,140 @@ class BlockValidator:
             )
 
     @staticmethod
-    def check_transactions_in_db(block: dict[str, Any],
-                                 request_object_callback: Callable[[str], None] | None = None) -> None:
+    def check_transactions_in_db(
+        block: dict[str, Any],
+        request_object_callback: Callable[[str], None] | None = None,
+    ) -> None:
         db = ObjectDB()
 
-        for tx_id in block.get("txids", []):
-            # Check if the transaction is already in the local DB
-            if not db.check_object_contained(tx_id):
-                if request_object_callback is not None:
-                    request_object_callback(tx_id)
+        missing_ids = [
+            tx_id
+            for tx_id in dict.fromkeys(block["txids"])
+            if not db.check_object_contained(tx_id)
+        ]
 
-                # 5-second timeout waiting logic (polling)
-                start_time = time.time()
-                found = False
-                timeout = 5.0  # 5 seconds limit according to protocol
+        if not missing_ids:
+            return
 
-                while time.time() - start_time < timeout:
-                    if db.check_object_contained(tx_id):
-                        found = True
-                        break
-                    time.sleep(0.1)  # Short sleep to prevent 100% CPU usage
+        if request_object_callback is not None:
+            for tx_id in missing_ids:
+                request_object_callback(tx_id)
 
-                # If the transaction still hasn't arrived after 5 seconds -> fail
-                if not found:
-                    raise BlockValidationError(
-                        "UNFINDABLE_OBJECT",
-                        f"Transaction {tx_id} could not be found within 5s"
-                    )
+        raise MissingTransactions(missing_ids)
+
+
 
     @staticmethod
-    def check_each_transaction_in_block(block: dict[str, Any]) -> None:
-        """
-        Step 8: Validate each transaction against the UTXO set and update state sequentially.
+    def execute_regular_transaction(
+        tx_id: str,
+        transaction: dict[str, Any],
+        utxos: set[tuple[str, int]],
+        db: ObjectDB,
+    ) -> int:
+        try:
+            validate_transaction_format(transaction)
+        except ValueError as error:
+            raise BlockValidationError("INVALID_FORMAT", str(error)) from error
 
-        ====================================================================
-        ! TEAM NOTICE (STEP 8 - UTXO STATE INTEGRATION) !
-        This method assumes the UTXO set management logic is implemented
-        and accessible via `utxo_manager` following state formula:
-        u' = (u \\ inputs) U outputs
-        ====================================================================
-        """
-        txids = block.get("txids", [])
-        db = ObjectDB()
-
-        if len(txids) != len(set(txids)):
+        if "height" in transaction:
             raise BlockValidationError(
-                "DUPLICATE_TRANSACTION_IN_BLOCK",
-                "Block contains duplicate transaction IDs"
+                "INVALID_FORMAT",
+                "Expected a regular transaction"
             )
 
-        for tx_id in txids:
-            tx_data = db.get_object_with_id(tx_id)
+        spent_outputs = [
+            (tx_input["outpoint"]["txid"], tx_input["outpoint"]["index"])
+            for tx_input in transaction["inputs"]
+        ]
 
-            # --- PLACEHOLDER / MOCK FOR UTXO INTEGRATION ---
-            # 1. Check if all inputs exist in current UTXO set
-            # 2. Check signatures and conservation law
-            # 3. Apply changes to UTXO set (remove spent, add new outputs)
-            # TODO do after UTXO helper is completed
-            # ------------------------------------------------
-            pass
+        for outpoint in spent_outputs:
+            if outpoint not in utxos:
+                raise BlockValidationError(
+                    "INVALID_TX_OUTPOINT",
+                    f"Output {outpoint} is unavailable or already spent"
+                )
+
+        try:
+            validate_transaction(transaction, db)
+            total_input = sum(
+                get_referenced_output(tx_input, db)["value"]
+                for tx_input in transaction["inputs"]
+            )
+        except TransactionValidationError as error:
+            raise BlockValidationError(error.name, str(error)) from error
+
+        total_output = sum(
+            output["value"] for output in transaction["outputs"]
+        )
+
+        utxos.difference_update(spent_outputs)
+        utxos.update(
+            (tx_id, index)
+            for index in range(len(transaction["outputs"]))
+        )
+
+        return total_input - total_output
+
+    @staticmethod
+    def check_each_transaction_in_block(
+        block: dict[str, Any],
+    ) -> tuple[int, set[tuple[str, int]], int]:
+        if block["previd"] is None:
+            return 0, set(), 0
+
+        db = ObjectDB()
+        parent_state = db.get_block_state(block["previd"])
+
+        if parent_state is None:
+            raise BlockValidationError(
+                "UNKNOWN_OBJECT",
+                "The parent block has no validated UTXO state"
+            )
+
+        parent_height, parent_utxos = parent_state
+        height = parent_height + 1
+        utxos = parent_utxos.copy()
+        total_fees = 0
+        coinbase_id = None
+
+        for position, tx_id in enumerate(block["txids"]):
+            transaction = db.get_object_with_id(tx_id)
+
+            if transaction is None:
+                raise MissingTransactions([tx_id])
+
+            try:
+                validate_transaction_format(transaction)
+            except ValueError as error:
+                raise BlockValidationError(
+                    "INVALID_FORMAT", str(error)
+                ) from error
+
+            if "height" in transaction:
+                if position != 0:
+                    raise BlockValidationError(
+                        "INVALID_BLOCK_COINBASE",
+                        "A coinbase may appear only at position 0"
+                    )
+
+                coinbase_id = tx_id
+                continue
+
+            for tx_input in transaction["inputs"]:
+                if tx_input["outpoint"]["txid"] == coinbase_id:
+                    raise BlockValidationError(
+                        "INVALID_TX_OUTPOINT",
+                        "The block's coinbase cannot be spent in the same block"
+                    )
+
+            total_fees += BlockValidator.execute_regular_transaction(
+                tx_id, transaction, utxos, db
+            )
+
+        if coinbase_id is not None:
+            utxos.add((coinbase_id, 0))
+
+        return height, utxos, total_fees
 
     @staticmethod
     def check_for_coinbase_transaction(block: dict[str, Any]) -> None:
@@ -194,68 +385,49 @@ class BlockValidator:
                             )
 
     @staticmethod
-    def validate_coinbase_transaction(block: dict[str, Any]) -> None:
-        """
-        8. Validate the coinbase transaction IF there is one.
-        If the block has no coinbase transaction, returns early.
-        (a) Check that the coinbase transaction has no inputs, exactly one output and a height.
-        (b) Verify the law of conservation for the coinbase transaction.
-        """
-        tx_ids = block.get("txids", [])
-        if not tx_ids:
+    def validate_coinbase_transaction(
+        block: dict[str, Any],
+        height: int,
+        total_fees: int,
+    ) -> None:
+        if not block["txids"]:
             return
 
         db = ObjectDB()
-        first_tx_id = tx_ids[0]
-        coinbase_tx_as_dict = db.get_object_with_id(first_tx_id)
-        if not coinbase_tx_as_dict:
+        first_tx_id = block["txids"][0]
+        transaction = db.get_object_with_id(first_tx_id)
+
+        if transaction is None:
+            raise MissingTransactions([first_tx_id])
+
+        if "height" not in transaction:
             return
 
-        # Fast check: If the first transaction has inputs, it's a regular transaction
-        # -> No coinbase exists in this block, so we skip validation safely.
-        inputs = coinbase_tx_as_dict.get("inputs", [])
-        if len(inputs) > 0:
-            return
-
-        # --- From here on, we validate the actual coinbase transaction (Rule 8a & 8b) ---
-        outputs = coinbase_tx_as_dict.get("outputs", [])
-        height = coinbase_tx_as_dict.get("height")
-        pubkey = outputs[0].get("pubkey") if outputs else None
-
-        if len(outputs) != 1:
+        try:
+            validate_transaction_format(transaction)
+        except ValueError as error:
             raise BlockValidationError(
-                "INVALID_COINBASE_TRANSACTION",
-                "Coinbase transaction must have exactly one output"
+                "INVALID_FORMAT", str(error)
+            ) from error
+
+        if transaction["height"] != height:
+            raise BlockValidationError(
+                "INVALID_BLOCK_COINBASE",
+                (
+                    f"Coinbase height {transaction['height']} "
+                    f"does not match block height {height}"
+                )
             )
 
-        if height is None or not isinstance(height, int) or height < 0:
+        block_reward = 50 * 10**12
+        maximum_payment = block_reward + total_fees
+        actual_payment = transaction["outputs"][0]["value"]
+
+        if actual_payment > maximum_payment:
             raise BlockValidationError(
-                "INVALID_COINBASE_TRANSACTION",
-                "Coinbase transaction must have a valid height format"
-            )
-
-        if not pubkey or not isinstance(pubkey, str):
-            raise BlockValidationError(
-                "INVALID_COINBASE_TRANSACTION",
-                "Coinbase transaction must have a valid public key format"
-            )
-
-        # (b) Verify the law of conservation
-        block_reward = 50 * 10 ** 12  # 50 * 10^12 picaker
-
-        total_fees = 0
-        for tx_id in tx_ids[1:]:
-            tx_data = db.get_object_with_id(tx_id)
-            if tx_data:
-                input_sum = sum(inp.get("value", 0) for inp in tx_data.get("inputs", []))
-                output_sum = sum(out.get("value", 0) for out in tx_data.get("outputs", []))
-                total_fees += max(0, input_sum - output_sum)
-
-        coinbase_output_value = outputs[0].get("value", 0)
-        max_allowed_output = block_reward + total_fees
-
-        if coinbase_output_value > max_allowed_output:
-            raise BlockValidationError(
-                "INVALID_COINBASE_TRANSACTION",
-                f"Coinbase output value ({coinbase_output_value}) exceeds allowed reward + fees ({max_allowed_output})"
+                "INVALID_BLOCK_COINBASE",
+                (
+                    f"Coinbase payment {actual_payment} exceeds "
+                    f"reward plus fees {maximum_payment}"
+                )
             )
