@@ -59,7 +59,7 @@ class ObjectDB:
         return True
 
     def check_object_contained(self, obj_id: str) -> bool:
-        """Check whether an object ID exists in the database."""
+        """Check whether an object ID exists in the database. true if contained"""
         query = "SELECT 1 FROM known_objects WHERE obj_id = ?"
         return bool(self._execute(query, (obj_id,)))
 

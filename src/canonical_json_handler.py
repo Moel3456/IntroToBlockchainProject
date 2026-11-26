@@ -10,7 +10,7 @@ from typing import Any
 # No whitespace outside strings.
 # Order keys alphabetically
 
-class CanonicalJSONHandler():
+class CanonicalJSONHandler:
     """Handle canonical JSON conversion and file operations."""
 
     @staticmethod

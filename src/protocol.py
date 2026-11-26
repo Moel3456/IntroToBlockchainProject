@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from src.canonical_json_handler import CanonicalJSONHandler
+from src.block_validator import BlockValidator, BlockValidationError
 from src.peers_storage import PeersStorage
 from src.object_db import ObjectDB
 from src.object_handler import ObjectHandler
@@ -198,7 +199,6 @@ def _validate_peers(message: dict[str, Any]) -> None:
         if not is_valid_peer_address(peer):
             shown = _shorten(peer) if isinstance(peer, str) else type(peer).__name__
             raise ProtocolViolation(INVALID_FORMAT, f"Invalid peer address {shown}")
-
 
 
 def _validate_object_message(message: dict[str, Any]) -> None:
@@ -360,12 +360,10 @@ class ProtocolHandler:
         else:
             logger.debug("Ignoring %r message from %r (not part of Task 1)", msg_type, state.conn_id)
 
-
     def _get_object_db(self) -> ObjectDB:
         if self._object_db is None:
             self._object_db = ObjectDB()
         return self._object_db
-
 
     def _receive_object(self, state: ConnectionState, transaction: dict[str, Any]) -> None:
         if self._object_db is None:
@@ -386,7 +384,6 @@ class ProtocolHandler:
             for peer in self._connections.values():
                 if peer.hello_received:
                     self._send(peer, announcement)
-
 
     def _peers_to_share(self) -> list[str]:
         try:
@@ -430,3 +427,35 @@ class ProtocolHandler:
             return
         line = CanonicalJSONHandler.to_canonical_json(message) + "\n"
         self._transport.send(state.conn_id, line.encode("utf-8"))
+
+    # TODO check method pls
+    def _receive_block(self, state: ConnectionState, block: dict[str, Any]) -> None:
+
+        # 1. define callback for getobjet messages
+        def request_missing_transaction(tx_id: str):
+            get_obj_msg = ObjectHandler.get_get_object_message(tx_id)
+            self._send(state, get_obj_msg)
+
+        try:
+            # do block validation
+            BlockValidator.validate_block(block, request_object_callback=request_missing_transaction)
+
+            # if successful continue with saving
+            self._get_object_db().store_object(block)
+
+            # Convert to canonical JSON and compute block_id
+            canonical_json = CanonicalJSONHandler.to_canonical_json(block)
+            block_id = ObjectHandler.to_object_id(canonical_json)
+
+            # Save the block in the local object database
+            if self._get_object_db().store_object(canonical_json):
+                # Gossip the new block to all connected peers using ihaveobject
+                announcement = ObjectHandler.get_i_have_object_message(block_id)
+                for peer in self._connections.values():
+                    if peer.hello_received:
+                        self._send(peer, announcement)
+
+        except BlockValidationError as e:
+            # TODO check which error and send corresponding message to client
+            pass
+        return
