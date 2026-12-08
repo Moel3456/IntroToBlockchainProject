@@ -3,6 +3,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+from src.genesis import GENESIS_BLOCK, GENESIS_BLOCK_ID
 from src.object_db import ObjectDB
 from src.object_handler import ObjectHandler
 
@@ -101,3 +102,32 @@ class TestObjectHandler(unittest.TestCase):
         self.assertIsNone(self.db.delete_object_with_id(obj_id))
 
         self.assertIsNone(self.db.get_object_with_id(obj_id, False))
+
+    def test_get_block_height(self):
+        self.assertEqual(self.db.get_block_height(GENESIS_BLOCK_ID), 0)
+        self.assertIsNone(self.db.get_block_height("0" * 64))
+
+        block_1 = {**GENESIS_BLOCK, "previd": GENESIS_BLOCK_ID}
+        block_1_id = ObjectHandler.to_object_id(
+            CanonicalJSONHandler.to_canonical_json(block_1)
+        )
+        self.db.store_validated_block(block_1, 1, set())
+        self.assertEqual(self.db.get_block_height(block_1_id), 1)
+
+    def test_get_longest_chain_tip(self):
+        tip_id, tip_height = self.db.get_longest_chain_tip()
+        self.assertEqual((tip_id, tip_height), (GENESIS_BLOCK_ID, 0))
+
+        block_1 = {**GENESIS_BLOCK, "previd": GENESIS_BLOCK_ID}
+        block_1_id = ObjectHandler.to_object_id(
+            CanonicalJSONHandler.to_canonical_json(block_1)
+        )
+        self.db.store_validated_block(block_1, 1, set())
+
+        block_2 = {**GENESIS_BLOCK, "previd": block_1_id}
+        block_2_id = ObjectHandler.to_object_id(
+            CanonicalJSONHandler.to_canonical_json(block_2)
+        )
+        self.db.store_validated_block(block_2, 2, set())
+
+        self.assertEqual(self.db.get_longest_chain_tip(), (block_2_id, 2))

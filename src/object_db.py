@@ -2,7 +2,7 @@ import sqlite3
 import json
 from pathlib import Path
 from typing import Any
-from src.genesis import GENESIS_BLOCK
+from src.genesis import GENESIS_BLOCK, GENESIS_BLOCK_ID
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 db_path = PROJECT_ROOT / "data" / "known_objects.db"
@@ -48,10 +48,9 @@ class ObjectDB:
             "utxo_json TEXT NOT NULL)"
         )
 
-
     def get_block_state(
-        self,
-        block_id: str,
+            self,
+            block_id: str,
     ) -> tuple[int, set[tuple[str, int]]] | None:
         rows = self._execute(
             "SELECT height, utxo_json FROM block_states WHERE block_id = ?",
@@ -68,12 +67,11 @@ class ObjectDB:
         }
         return height, utxos
 
-
     def store_validated_block(
-        self,
-        block: dict[str, Any],
-        height: int,
-        utxos: set[tuple[str, int]],
+            self,
+            block: dict[str, Any],
+            height: int,
+            utxos: set[tuple[str, int]],
     ) -> bool:
         canonical_json = CanonicalJSONHandler.to_canonical_json(block)
         block_id = ObjectHandler.to_object_id(canonical_json)
@@ -144,3 +142,21 @@ class ObjectDB:
         Returns None if deleted or not present"""
         query = "DELETE FROM known_objects WHERE obj_id = ?"
         self._execute(query, (obj_id,))
+
+    def get_block_height(self, block_id: str) -> int | None:
+        """Return the height of a block with specified ID."""
+        rows = self._execute(
+            "SELECT height FROM block_states WHERE block_id = ?",
+            (block_id,),
+        )
+        return rows[0][0] if rows else None
+
+    def get_longest_chain_tip(self) -> tuple[str, int]:
+        """Return (tip_block_id, height) of the longest validated chain."""
+        rows = self._execute(
+            "SELECT block_id, height FROM block_states "
+            "ORDER BY height DESC, rowid DESC LIMIT 1"
+        )
+        if not rows:
+            return GENESIS_BLOCK_ID, 0
+        return rows[0][0], rows[0][1]
