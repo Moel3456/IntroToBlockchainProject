@@ -77,25 +77,20 @@ class ObjectDB:
         block_id = ObjectHandler.to_object_id(canonical_json)
         utxo_json = json.dumps(sorted(utxos))
 
-        connection = sqlite3.connect(self.DB_PATH, timeout=10)
+        if self.get_block_height(block_id) is not None:
+            return False
 
-        try:
-            with connection:
-                connection.execute(
-                    "INSERT OR IGNORE INTO known_objects "
-                    "(obj_id, obj_json) VALUES (?, ?)",
-                    (block_id, canonical_json),
-                )
-
-                cursor = connection.execute(
-                    "INSERT OR IGNORE INTO block_states "
-                    "(block_id, height, utxo_json) VALUES (?, ?, ?)",
-                    (block_id, height, utxo_json),
-                )
-
-                return cursor.rowcount == 1
-        finally:
-            connection.close()
+        self._execute(
+            "INSERT OR IGNORE INTO known_objects "
+            "(obj_id, obj_json) VALUES (?, ?)",
+            (block_id, canonical_json),
+        )
+        self._execute(
+            "INSERT OR IGNORE INTO block_states "
+            "(block_id, height, utxo_json) VALUES (?, ?, ?)",
+            (block_id, height, utxo_json),
+        )
+        return True
 
     def store_object(self, obj: str | dict) -> bool:
         """Store a canonical JSON object if it does not already exist.
