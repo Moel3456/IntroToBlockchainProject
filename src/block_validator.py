@@ -1,9 +1,9 @@
-import time
 import re
-from typing import Any, Callable
+import time
+from typing import Any
 
-from src.genesis import GENESIS_BLOCK_ID
 from src.canonical_json_handler import CanonicalJSONHandler
+from src.genesis import GENESIS_BLOCK_ID
 from src.object_db import ObjectDB
 from src.object_handler import ObjectHandler
 from src.transaction_validator import (
@@ -29,17 +29,13 @@ class MissingTransactions(Exception):
 class BlockValidator:
     @staticmethod
     def validate_block(
-        block: dict[str, Any],
-        request_object_callback: Callable[[str], None] | None = None,
+            block: dict[str, Any],
     ) -> tuple[int, set[tuple[str, int]]]:
         BlockValidator.check_all_fields_exist(block)
         BlockValidator.check_target(block)
         BlockValidator.check_pow(block)
         BlockValidator.check_previous_block(block)
-        BlockValidator.check_transactions_in_db(
-            block,
-            request_object_callback,
-        )
+        BlockValidator.check_transactions_in_db(block)
 
         height, utxos, total_fees = (
             BlockValidator.check_each_transaction_in_block(block)
@@ -87,6 +83,12 @@ class BlockValidator:
             raise BlockValidationError(
                 "INVALID_FORMAT",
                 "Block previd must reference a block"
+            )
+
+        if db.get_block_state(previous_id) is None:
+            raise BlockValidationError(
+                "UNKNOWN_OBJECT",
+                "Parent block has no validated block state"
             )
 
         if block["created"] <= parent["created"]:
@@ -195,8 +197,7 @@ class BlockValidator:
 
     @staticmethod
     def check_transactions_in_db(
-        block: dict[str, Any],
-        request_object_callback: Callable[[str], None] | None = None,
+            block: dict[str, Any],
     ) -> None:
         db = ObjectDB()
 
@@ -206,14 +207,8 @@ class BlockValidator:
             if not db.check_object_contained(tx_id)
         ]
 
-        if not missing_ids:
-            return
-
-        if request_object_callback is not None:
-            for tx_id in missing_ids:
-                request_object_callback(tx_id)
-
-        raise MissingTransactions(missing_ids)
+        if missing_ids:
+            raise MissingTransactions(missing_ids)
 
 
 
@@ -328,61 +323,6 @@ class BlockValidator:
             utxos.add((coinbase_id, 0))
 
         return height, utxos, total_fees
-
-    @staticmethod
-    def check_for_coinbase_transaction(block: dict[str, Any]) -> None:
-        """
-        Check for coinbase transactions according to the protocol:
-        - At most one coinbase transaction in a block.
-        - If present, must be at index 0 in txids.
-        - The coinbase transaction cannot be spent in another transaction in the same block.
-        - Coinbase is optional (even if txids is not empty, it might not be present).
-        """
-        tx_ids = block.get("txids", [])
-        if not tx_ids:
-            return
-
-        db = ObjectDB()
-        first_tx_id = tx_ids[0]
-
-        # check if first transaction is coinbase transaction
-        first_tx = db.get_object_with_id(first_tx_id)
-        if first_tx is None:
-            raise BlockValidationError(
-                "UNFINDABLE_OBJECT",
-                f"Transaction {first_tx_id} not found in database"
-            )
-
-        has_coinbase = "inputs" not in first_tx or len(first_tx["inputs"]) == 0
-
-        # If we have a coinbase, check from index one onward. If not, check all txs from index 0.
-        txs_to_check = tx_ids[1:] if has_coinbase else tx_ids
-
-        for tx_id in txs_to_check:
-            tx_data = db.get_object_with_id(tx_id)
-            if tx_data and len(tx_data.get("inputs", [])) == 0:
-                if has_coinbase:
-                    raise BlockValidationError(
-                        "INVALID_COINBASE_TRANSACTION",
-                        "At most one coinbase transaction is allowed in a block"
-                    )
-                else:
-                    raise BlockValidationError(
-                        "INVALID_COINBASE_TRANSACTION",
-                        "A coinbase transaction must be at index 0 if present"
-                    )
-
-        # If we have a coinbase, additionally check that it's not spent in the block
-        if has_coinbase:
-            for tx_id in tx_ids[1:]:
-                tx_data = db.get_object_with_id(tx_id)
-                if tx_data:
-                    for inp in tx_data.get("inputs", []):
-                        if inp.get("txid") == first_tx_id or inp.get("objectid") == first_tx_id:
-                            raise BlockValidationError(
-                                "INVALID_COINBASE_TRANSACTION",
-                                "Coinbase transaction cannot be spent in the same block"
-                            )
 
     @staticmethod
     def validate_coinbase_transaction(

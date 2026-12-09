@@ -131,3 +131,36 @@ class TestObjectHandler(unittest.TestCase):
         self.db.store_validated_block(block_2, 2, set())
 
         self.assertEqual(self.db.get_longest_chain_tip(), (block_2_id, 2))
+
+    def test_store_validated_block_returns_true_on_first_insert(self) -> None:
+        block_1 = {
+            **GENESIS_BLOCK,
+            "previd": GENESIS_BLOCK_ID,
+            "created": GENESIS_BLOCK["created"] + 100,
+            "nonce": "0" * 63 + "1",
+        }
+        block_1_id = ObjectHandler.to_object_id(
+            CanonicalJSONHandler.to_canonical_json(block_1)
+        )
+        utxos = {("tx_1", 0)}
+
+        result = self.db.store_validated_block(block_1, height=1, utxos=utxos)
+
+        self.assertTrue(result)
+        self.assertEqual(self.db.get_block_height(block_1_id), 1)
+        self.assertEqual(self.db.get_block_state(block_1_id), (1, utxos))
+
+    def test_store_validated_block_returns_false_on_duplicate(self) -> None:
+        block_1 = {
+            **GENESIS_BLOCK,
+            "previd": GENESIS_BLOCK_ID,
+            "created": GENESIS_BLOCK["created"] + 100,
+            "nonce": "0" * 63 + "1",
+        }
+        utxos = {("tx_1", 0)}
+
+        first_result = self.db.store_validated_block(block_1, height=1, utxos=utxos)
+        second_result = self.db.store_validated_block(block_1, height=1, utxos=utxos)
+
+        self.assertTrue(first_result)
+        self.assertFalse(second_result)
