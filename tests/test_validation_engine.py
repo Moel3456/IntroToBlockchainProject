@@ -78,11 +78,10 @@ class TestValidationEngine(unittest.TestCase):
         self.engine._on_timeout("object1")
 
         self.assertNotIn("object1", self.engine.pending_objects)
-        self.assertEqual(
-            self.engine.invalid_objects["object1"],
-            "UNFINDABLE_OBJECT",
-        )
+        self.assertNotIn("object1", self.engine.invalid_objects)
         self.callbacks.send_error.assert_called_once()
+        self.assertEqual(self.callbacks.send_error.call_args.args[2], "UNFINDABLE_OBJECT")
+        self.assertIs(self.callbacks.send_error.call_args.args[4], False)
 
     def test_invalid_dependency_rejects_dependent_object(self):
         self.engine.pending_objects["object1"] = {
@@ -132,7 +131,11 @@ class TestValidationEngine(unittest.TestCase):
     def test_object_resumes_after_all_dependencies_validated(self):
         self.engine.db.check_object_contained.return_value = False
 
-        obj = {"type": "transaction"}
+        obj = {
+            "type": "transaction",
+            "height": 0,
+            "outputs": [{"pubkey": "a" * 64, "value": 0}],
+        }
 
         self.engine._wait_for_dependencies(
             "object1",
@@ -155,3 +158,4 @@ class TestValidationEngine(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

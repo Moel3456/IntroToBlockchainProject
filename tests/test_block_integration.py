@@ -77,7 +77,7 @@ class TestBlockIntegration(unittest.TestCase):
                     json.dumps({"type": "object", "object": block}).encode(),
                 )
 
-                self.assertIn(block_id, handler._pending_blocks)
+                self.assertIn(block_id, handler._get_validation_engine().pending_objects)
                 self.assertIsNone(db.get_object_with_id(block_id))
 
                 requests = [
@@ -101,7 +101,7 @@ class TestBlockIntegration(unittest.TestCase):
                     db.get_block_state(block_id),
                     (1, {(tx_id, 0)}),
                 )
-                self.assertEqual(handler._pending_blocks, {})
+                self.assertEqual(handler._get_validation_engine().pending_objects, {})
 
                 announcements = [
                     (call.args[0], json.loads(call.args[1]))
@@ -183,7 +183,7 @@ class TestBlockIntegration(unittest.TestCase):
                 )
 
                 self.assertIn(
-                    spending_id, handler._pending_transactions
+                    spending_id, handler._get_validation_engine().pending_objects
                 )
                 self.assertIsNone(db.get_object_with_id(spending_id))
 
@@ -199,5 +199,5 @@ class TestBlockIntegration(unittest.TestCase):
                 self.assertEqual(
                     db.get_object_with_id(spending_id), spending
                 )
-                self.assertEqual(handler._pending_transactions, {})
+                self.assertEqual(handler._get_validation_engine().pending_objects, {})
                 transport.close.assert_not_called()

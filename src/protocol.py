@@ -54,6 +54,7 @@ from src.peers_storage import PeersStorage
 from src.object_db import ObjectDB
 from src.object_handler import ObjectHandler
 from src.transaction_validator import TransactionValidationError, validate_transaction
+from src.validation_engine import EngineCallbacks, ValidationEngine
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +234,22 @@ def _validate_object_id_message(message: dict[str, Any]) -> None:
         raise ProtocolViolation(INVALID_FORMAT, "objectid must be 64 lowercase hex characters")
 
 
+
+def _validate_chaintip(message: dict[str, Any]) -> None:
+    _require_exact_keys(message, {"type", "blockid"})
+    block_id = message["blockid"]
+
+    if (
+        not isinstance(block_id, str)
+        or re.fullmatch(r"[0-9a-f]{64}", block_id) is None
+    ):
+        raise ProtocolViolation(
+            INVALID_FORMAT,
+            "blockid must be 64 lowercase hex characters",
+        )
+
+
+
 _VALIDATORS: dict[str, Callable[[dict[str, Any]], None]] = {
     "hello": _validate_hello,
     "getpeers": _validate_getpeers,
@@ -240,6 +257,8 @@ _VALIDATORS: dict[str, Callable[[dict[str, Any]], None]] = {
     "object": _validate_object_message,
     "ihaveobject": _validate_object_id_message,
     "getobject": _validate_object_id_message,
+    "getchaintip": _validate_getpeers,
+    "chaintip": _validate_chaintip,
 }
 
 
@@ -275,7 +294,11 @@ class ProtocolHandler:
         self._advertised_address = advertised_address
         self._storage = storage
         self._object_db: ObjectDB | None = None
+        self._validation_engine: ValidationEngine | None = None
         self._clock = clock
+        self._validation_timeouts: dict[
+            str, tuple[float, Callable[[], None]]
+        ] = {}
         self._connections: dict[ConnectionId, ConnectionState] = {}
         self._pending_blocks: dict[str, PendingBlock] = {}
         self._pending_transactions: dict[str, PendingTransaction] = {}
@@ -293,6 +316,7 @@ class ProtocolHandler:
             # waiting for the remote hello.
             self._send(state, {"type": "hello", "version": PROTOCOL_VERSION, "agent": self._agent})
             self._send(state, {"type": "getpeers"})
+            self._send(state, {"type": "getchaintip"})
 
     def on_line(self, conn_id: ConnectionId, line: bytes) -> None:
         with self._lock:
@@ -329,9 +353,85 @@ class ProtocolHandler:
         with self._lock:
             self._connections.pop(conn_id, None)
 
+
+
+    def _engine_request_object(self, object_id: str) -> None:
+        with self._lock:
+            message = {
+                "type": "getobject",
+                "objectid": object_id,
+            }
+
+            for peer in list(self._connections.values()):
+                if peer.hello_received and not peer.closing:
+                    self._send(peer, message)
+
+    def _engine_broadcast_object(self, object_id: str) -> None:
+        with self._lock:
+            message = {
+                "type": "ihaveobject",
+                "objectid": object_id,
+            }
+
+            for peer in list(self._connections.values()):
+                if peer.hello_received and not peer.closing:
+                    self._send(peer, message)
+
+    def _engine_send_error(
+            self,
+            peer_id: ConnectionId | None,
+            object_id: str | None,
+            error_name: str,
+            message: str,
+            close_connection: bool,
+    ) -> None:
+        with self._lock:
+            state = self._connections.get(peer_id)
+
+            if state is None or state.closing:
+                return
+
+            if close_connection:
+                self._reject(
+                    state,
+                    ProtocolViolation(error_name, message),
+                )
+            else:
+                self._send(state, {
+                    "type": "error",
+                    "name": error_name,
+                    "msg": message,
+                })
+
+
+    def _schedule_validation_timeout(
+            self,
+            object_id: str,
+            seconds: float,
+            callback: Callable[[], None],
+    ) -> None:
+        with self._lock:
+            self._validation_timeouts[object_id] = (
+                self._clock() + seconds,
+                callback,
+            )
+
+    def _cancel_validation_timeout(self, object_id: str) -> None:
+        with self._lock:
+            self._validation_timeouts.pop(object_id, None)
+
+
+
     def check_timeouts(self) -> None:
         with self._lock:
             now = self._clock()
+
+            for object_id in list(self._validation_timeouts):
+                timer = self._validation_timeouts.get(object_id)
+
+                if timer is not None and now >= timer[0]:
+                    self._validation_timeouts.pop(object_id)
+                    timer[1]()
 
             expired_connections = [
                 state
@@ -413,13 +513,19 @@ class ProtocolHandler:
             self._send(state, {"type": "peers", "peers": self._peers_to_share()})
         elif msg_type == "peers":
             self._store_peers(message["peers"])
+        elif msg_type == "getchaintip":
+            block_id, _ = self._get_validation_engine().get_longest_chain_tip()
+            self._send(state, {
+                "type": "chaintip",
+                "blockid": block_id,
+            })
+        elif msg_type == "chaintip":
+            self._receive_chaintip(state, message["blockid"])
         elif msg_type == "object":
-            obj = message["object"]
-
-            if obj.get("type") == "block":
-                self._receive_block(state, obj)
-            else:
-                self._receive_object(state, obj)
+            self._get_validation_engine().submit_object(
+                message["object"],
+                peer_id=state.conn_id,
+            )
         elif msg_type == "ihaveobject":
             object_id = message["objectid"]
             if not self._get_object_db().check_object_contained(object_id):
@@ -439,6 +545,55 @@ class ProtocolHandler:
             logger.warning("%r reported error %r: %r", state.conn_id, message.get("name"), message.get("msg"))
         else:
             logger.debug("Ignoring %r message from %r (not part of Task 1)", msg_type, state.conn_id)
+
+
+
+    def _get_validation_engine(self) -> ValidationEngine:
+        if self._validation_engine is None:
+            callbacks = EngineCallbacks(
+                request_object=self._engine_request_object,
+                broadcast_object=self._engine_broadcast_object,
+                send_error=self._engine_send_error,
+                schedule_timeout=self._schedule_validation_timeout,
+                cancel_timeout=self._cancel_validation_timeout,
+            )
+
+            self._validation_engine = ValidationEngine(
+                callbacks=callbacks,
+                db=self._get_object_db(),
+            )
+
+        return self._validation_engine
+
+
+    def _receive_chaintip(
+            self,
+            state: ConnectionState,
+            block_id: str,
+    ) -> None:
+        known_object = self._get_object_db().get_object_with_id(
+            block_id,
+            as_dict=True,
+        )
+
+        if (
+            known_object is not None
+            and known_object.get("type") != "block"
+        ):
+            raise ProtocolViolation(
+                INVALID_FORMAT,
+                "Chain tip must identify a block",
+            )
+
+        if int(block_id, 16) >= int(ValidationEngine.FIXED_TARGET, 16):
+            raise ProtocolViolation(
+                "INVALID_BLOCK_POW",
+                "Chain tip does not satisfy proof of work",
+            )
+
+        if known_object is None:
+            self._engine_request_object(block_id)
+
 
     def _get_object_db(self) -> ObjectDB:
         if self._object_db is None:

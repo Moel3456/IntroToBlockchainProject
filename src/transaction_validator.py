@@ -93,11 +93,17 @@ class TransactionValidationError(ValueError):
         self.name = name
 
 
-def get_referenced_output(tx_input: dict, object_db: ObjectDB) -> dict:
+def get_referenced_output(
+        tx_input: dict,
+        object_db: ObjectDB,
+        received_objects: dict[str, dict] | None = None,
+) -> dict:
     """Find the previous output for an input whose format has been checked."""
     txid = tx_input["outpoint"]["txid"]
     index = tx_input["outpoint"]["index"]
     previous_tx = object_db.get_object_with_id(txid)
+    if previous_tx is None and received_objects is not None:
+        previous_tx = received_objects.get(txid)
 
     if previous_tx is None:
         raise TransactionValidationError("UNKNOWN_OBJECT", f"Unknown transaction {txid}")
@@ -112,7 +118,13 @@ def get_referenced_output(tx_input: dict, object_db: ObjectDB) -> dict:
     return outputs[index]
 
 
-def validate_transaction(transaction: dict, object_db: ObjectDB) -> None:
+def validate_transaction(
+        transaction: dict,
+        object_db: ObjectDB,
+        *,
+        allow_missing: bool = False,
+        received_objects: dict[str, dict] | None = None,
+) -> None:
     """Validate a transaction for Task 2."""
     try:
         validate_transaction_format(transaction)
@@ -132,6 +144,7 @@ def validate_transaction(transaction: dict, object_db: ObjectDB) -> None:
 
     seen_outpoints = set()
     total_input = 0
+    missing_inputs = False
 
     for tx_input in transaction["inputs"]:
         outpoint = tx_input["outpoint"]
@@ -142,7 +155,15 @@ def validate_transaction(transaction: dict, object_db: ObjectDB) -> None:
             )
         seen_outpoints.add(key)
 
-        previous_output = get_referenced_output(tx_input, object_db)
+        try:
+            previous_output = get_referenced_output(
+                tx_input, object_db, received_objects
+            )
+        except TransactionValidationError as error:
+            if allow_missing and error.name == "UNKNOWN_OBJECT":
+                missing_inputs = True
+                continue
+            raise
         public_key = Ed25519PublicKey.from_public_bytes(
             bytes.fromhex(previous_output["pubkey"])
         )
@@ -156,7 +177,7 @@ def validate_transaction(transaction: dict, object_db: ObjectDB) -> None:
         total_input += previous_output["value"]
 
     total_output = sum(output["value"] for output in transaction["outputs"])
-    if total_output > total_input:
+    if not missing_inputs and total_output > total_input:
         raise TransactionValidationError(
             "INVALID_TX_CONSERVATION", "Output value exceeds input value"
         )

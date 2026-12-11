@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from src.canonical_json_handler import CanonicalJSONHandler
+from src.genesis import GENESIS_BLOCK_ID
 from src.object_db import ObjectDB
 from src.object_handler import ObjectHandler
 from src.block_validator import (
@@ -14,6 +15,7 @@ from src.block_validator import (
 )
 from src.transaction_validator import (
     TransactionValidationError,
+    get_referenced_output,
     validate_transaction_format,
     validate_transaction,
 )
@@ -33,39 +35,19 @@ class EngineCallbacks:
 def validate_block_syntax(
         block: dict[str, Any],
 ) -> tuple[bool, str, str]:
-    """Check block fields that do not require chain state."""
+    """Check block rules that do not require other objects."""
+    try:
+        BlockValidator.check_all_fields_exist(block)
+        BlockValidator.check_target(block)
+    except BlockValidationError as error:
+        return False, error.error_name, str(error)
 
-    if "previd" not in block:
-        return False, "INVALID_FORMAT", "Missing block previd"
-
-    prev_id = block["previd"]
-    if prev_id is not None and (
-            not isinstance(prev_id, str) or not prev_id
-    ):
-        return False, "INVALID_FORMAT", "Invalid block previd"
-
-    txids = block.get("txids")
-    if not isinstance(txids, list) or not all(
-            isinstance(txid, str) for txid in txids
-    ):
-        return False, "INVALID_FORMAT", "Invalid block txids"
-
-    created = block.get("created")
-    if not isinstance(created, int) or isinstance(created, bool):
-        return False, "INVALID_FORMAT", "Invalid block timestamp"
-
-    if created >= int(time.time()):
+    if block["created"] > time.time():
         return (
             False,
             "INVALID_BLOCK_TIMESTAMP",
             "Block timestamp is in the future",
         )
-
-    if not isinstance(block.get("nonce"), str):
-        return False, "INVALID_FORMAT", "Invalid block nonce"
-
-    if not isinstance(block.get("T"), str):
-        return False, "INVALID_FORMAT", "Invalid block target"
 
     return True, "", ""
 
@@ -78,8 +60,8 @@ class ValidationEngine:
     )
     DEPENDENCY_TIMEOUT = 5.0
 
-    def __init__(self, callbacks: EngineCallbacks) -> None:
-        self.db = ObjectDB()
+    def __init__(self, callbacks: EngineCallbacks, db: ObjectDB | None = None) -> None:
+        self.db = db if db is not None else ObjectDB()
         self.cb = callbacks
 
         self.longest_tip_id, self.longest_height = (
@@ -152,6 +134,9 @@ class ValidationEngine:
                 f"Unsupported object type: {obj_type}",
             )
 
+        for dependent_id in list(self.dependents_of.get(obj_id, set())):
+            self._recheck_pending_object(dependent_id)
+
     def get_longest_chain_tip(self) -> tuple[str, int]:
         """Return the longest valid chain tip and its height."""
 
@@ -200,7 +185,7 @@ class ValidationEngine:
             obj_id,
             error_name,
             message,
-            True,
+            error_name != "UNFINDABLE_OBJECT",
         )
 
     def _refresh_longest_tip(self) -> None:
@@ -221,7 +206,15 @@ class ValidationEngine:
         """Validate a transaction or wait for its input transactions."""
 
         try:
-            validate_transaction_format(tx)
+            validate_transaction(
+                tx, self.db, allow_missing=True,
+                received_objects=self.pending_objects,
+            )
+        except TransactionValidationError as error:
+            self._reject_object(
+                tx_id, peer_id, error.name, str(error)
+            )
+            return
         except ValueError as error:
             self._reject_object(
                 tx_id,
@@ -324,6 +317,12 @@ class ValidationEngine:
         if not self._check_known_parent(block_id, block, peer_id):
             return
 
+        if not self._check_known_coinbases(block_id, block, peer_id):
+            return
+
+        if not self._check_known_block_fees(block_id, block, peer_id):
+            return
+
         missing_ids = self._get_missing_dependencies(dependency_ids)
 
         if missing_ids:
@@ -403,36 +402,139 @@ class ValidationEngine:
             block: dict[str, Any],
             peer_id: str | None,
     ) -> bool:
-        """Check timestamp ordering if the parent is already a block."""
-
         parent_id = block["previd"]
 
         if parent_id is None:
+            if block_id != GENESIS_BLOCK_ID:
+                self._reject_object(
+                    block_id, peer_id, "INVALID_GENESIS",
+                    "Only the protocol's genesis block may have no parent",
+                )
+                return False
             return True
 
-        if self.db.get_block_state(parent_id) is None:
+        parent = self.db.get_object_with_id(parent_id, as_dict=True)
+        if parent is None:
+            parent = self.pending_objects.get(parent_id)
+        if parent is None:
             return True
 
-        parent = self.db.get_object_with_id(
-            parent_id,
-            as_dict=True,
-        )
-
-        if not isinstance(parent, dict):
-            return True
-
-        parent_created = parent.get("created")
-
-        if (
-                isinstance(parent_created, int)
-                and block["created"] <= parent_created
-        ):
+        if parent.get("type") != "block":
             self._reject_object(
-                block_id,
-                peer_id,
-                "INVALID_BLOCK_TIMESTAMP",
-                "Block timestamp must be greater than parent timestamp",
+                block_id, peer_id, "INVALID_FORMAT",
+                "Block previd must reference a block",
             )
+            return False
+
+        if block["created"] <= parent["created"]:
+            self._reject_object(
+                block_id, peer_id, "INVALID_BLOCK_TIMESTAMP",
+                "Block timestamp must be strictly later than its parent's",
+            )
+            return False
+
+        return True
+
+    def _check_known_coinbases(
+            self,
+            block_id: str,
+            block: dict[str, Any],
+            peer_id: str | None,
+    ) -> bool:
+        parent_state = self.db.get_block_state(block["previd"])
+        known_transactions = []
+        coinbase_id = None
+
+        try:
+            for position, tx_id in enumerate(block["txids"]):
+                transaction = self.db.get_object_with_id(tx_id, as_dict=True)
+                if transaction is None:
+                    transaction = self.pending_objects.get(tx_id)
+                if transaction is None:
+                    continue
+
+                validate_transaction_format(transaction)
+                known_transactions.append(transaction)
+
+                if "height" in transaction:
+                    if position != 0:
+                        raise BlockValidationError(
+                            "INVALID_BLOCK_COINBASE",
+                            "A coinbase may appear only at position 0",
+                        )
+                    coinbase_id = tx_id
+                    if parent_state is not None and transaction["height"] != parent_state[0] + 1:
+                        raise BlockValidationError(
+                            "INVALID_BLOCK_COINBASE",
+                            "Coinbase height does not match block height",
+                        )
+
+            if coinbase_id is not None:
+                for transaction in known_transactions:
+                    for tx_input in transaction.get("inputs", []):
+                        if tx_input["outpoint"]["txid"] == coinbase_id:
+                            raise BlockValidationError(
+                                "INVALID_TX_OUTPOINT",
+                                "The block's coinbase cannot be spent in the same block",
+                            )
+
+        except BlockValidationError as error:
+            self._reject_object(block_id, peer_id, error.error_name, str(error))
+            return False
+        except ValueError as error:
+            self._reject_object(block_id, peer_id, "INVALID_FORMAT", str(error))
+            return False
+
+        return True
+
+    def _check_known_block_fees(
+            self,
+            block_id: str,
+            block: dict[str, Any],
+            peer_id: str | None,
+    ) -> bool:
+        transactions = []
+        for tx_id in block["txids"]:
+            transaction = self.db.get_object_with_id(tx_id, as_dict=True)
+            if transaction is None:
+                transaction = self.pending_objects.get(tx_id)
+            if transaction is None:
+                return True
+            transactions.append(transaction)
+
+        if not transactions or "height" not in transactions[0]:
+            return True
+
+        try:
+            total_fees = 0
+            for transaction in transactions[1:]:
+                validate_transaction(
+                    transaction, self.db,
+                    received_objects=self.pending_objects,
+                )
+                input_value = sum(
+                    get_referenced_output(
+                        tx_input, self.db, self.pending_objects
+                    )["value"]
+                    for tx_input in transaction["inputs"]
+                )
+                output_value = sum(
+                    output["value"] for output in transaction["outputs"]
+                )
+                total_fees += input_value - output_value
+
+            payment = transactions[0]["outputs"][0]["value"]
+            if payment > 50 * 10**12 + total_fees:
+                self._reject_object(
+                    block_id, peer_id, "INVALID_BLOCK_COINBASE",
+                    "Coinbase payment exceeds reward plus fees",
+                )
+                return False
+
+        except TransactionValidationError as error:
+            if error.name == "UNKNOWN_OBJECT":
+                return True
+            self._reject_object(block_id, peer_id, error.name, str(error))
             return False
 
         return True
@@ -641,6 +743,30 @@ class ValidationEngine:
 
             if not missing:
                 self._resume_pending_object(obj_id)
+            else:
+                self._recheck_pending_object(obj_id)
+
+    def _recheck_pending_object(self, obj_id: str) -> None:
+        """Check newly available information without restarting arrival timers."""
+        obj = self.pending_objects.get(obj_id)
+        if obj is None:
+            return
+        peer_id = self.pending_peer_ids.get(obj_id)
+
+        if obj["type"] == "transaction":
+            try:
+                validate_transaction(
+                    obj, self.db, allow_missing=True,
+                    received_objects=self.pending_objects,
+                )
+            except TransactionValidationError as error:
+                self._reject_object(obj_id, peer_id, error.name, str(error))
+        elif obj["type"] == "block":
+            if not self._check_known_parent(obj_id, obj, peer_id):
+                return
+            if not self._check_known_coinbases(obj_id, obj, peer_id):
+                return
+            self._check_known_block_fees(obj_id, obj, peer_id)
 
     def _resume_pending_object(self, obj_id: str) -> None:
         """Cancel timeout and restart object validation."""
@@ -691,7 +817,8 @@ class ValidationEngine:
         if obj_id in self.invalid_objects:
             return
 
-        self.invalid_objects[obj_id] = error_name
+        if error_name != "UNFINDABLE_OBJECT":
+            self.invalid_objects[obj_id] = error_name
 
         self._remove_pending_state(obj_id)
 
@@ -759,3 +886,4 @@ class ValidationEngine:
                 f"Dependency {obj_id} is unavailable or invalid",
                 error_name,
             )
+

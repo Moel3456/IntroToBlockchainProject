@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from unittest.mock import Mock
 from src.canonical_json_handler import CanonicalJSONHandler
 from src.peers_storage import PeersStorage
 from src.protocol import (
@@ -113,6 +114,7 @@ class TestConnectionOpening(ProtocolTestCase):
             [
                 {"type": "hello", "version": "0.10.0", "agent": "TestNode 0.10.0"},
                 {"type": "getpeers"},
+                {"type": "getchaintip"},
             ],
             self.transport.messages("a"),
         )
@@ -129,7 +131,10 @@ class TestConnectionOpening(ProtocolTestCase):
     def test_same_behaviour_for_outgoing_connections(self):
         self.handler.on_connection_opened("out", outgoing_peer="peer.example.com:18018")
 
-        self.assertEqual(["hello", "getpeers"], [m["type"] for m in self.transport.messages("out")])
+        self.assertEqual(
+            ["hello", "getpeers", "getchaintip"],
+            [m["type"] for m in self.transport.messages("out")],
+        )
 
     def test_opening_same_connection_twice_is_a_programming_error(self):
         self.handler.on_connection_opened("a")
@@ -371,10 +376,29 @@ class TestSelectPeersToShare(unittest.TestCase):
 
 
 class TestOtherMessagesAndClosing(ProtocolTestCase):
+
+
+    def test_getchaintip_returns_current_tip(self):
+        self._open_after_handshake("a")
+        tip_id = "0" * 64
+        engine = Mock()
+        engine.get_longest_chain_tip.return_value = (tip_id, 3)
+        self.handler._validation_engine = engine
+
+        self.handler.on_line("a", b'{"type":"getchaintip"}')
+
+        self.assertEqual(
+            [{"type": "chaintip", "blockid": tip_id}],
+            self.transport.messages("a"),
+        )
+        engine.get_longest_chain_tip.assert_called_once_with()
+        self.assertStillOpen("a")
+
+
+
     def test_later_task_messages_are_ignored_after_handshake(self):
         self._open_after_handshake("a")
         for line in [
-            b'{"type":"getchaintip"}',
             b'{"type":"getmempool"}',
             b'{"type":"error","name":"INVALID_FORMAT","msg":"x"}',
         ]:
